@@ -23,8 +23,14 @@ export async function connectToMongoDB() {
 
 const mongoClient = await connectToMongoDB();
 
+const db = mongoClient.db("trimly");
+const database = db.collection("studios");
+const users = db.database("user");
 
-
+app.get("/users", async (req, res) => {
+  const result = await users.find().toArray();
+  res.send(result);
+});
 
 app.get("/", (req, res) => {
   res.send("Hello backend!");
