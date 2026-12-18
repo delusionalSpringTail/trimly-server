@@ -73,7 +73,14 @@ app.get("/services", async (req, res) => {
     }
   }
 
-  const cursor = servicesInfo.find(query);
+  const sortOption = {};
+  if (req.query.sort === "price-asc") {
+    sortOption.price = 1;
+  } else if (req.query.sort === "price-desc") {
+    sortOption.price = -1;
+  }
+
+  const cursor = servicesInfo.find(query).sort(sortOption);
   const result = await cursor.toArray();
   res.send(result);
 });
