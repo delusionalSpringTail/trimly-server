@@ -34,8 +34,47 @@ app.post("/services", async (req, res) => {
   res.send(result);
 });
 
+const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 app.get("/services", async (req, res) => {
-  const result = await servicesInfo.find().toArray();
+  const query = {};
+
+  if (req.query.category) {
+    query.category = req.query.category;
+  }
+
+  if (req.query.status) {
+    query.status = req.query.status;
+  }
+
+  if (req.query.serviceName) {
+    query.serviceName = {
+      $regex: escapeRegex(String(req.query.serviceName).trim()),
+      $options: "i",
+    };
+  }
+
+  if (req.query.address) {
+    query.address = {
+      $regex: escapeRegex(String(req.query.address).trim()),
+      $options: "i",
+    };
+  }
+
+  if (req.query.search) {
+    const search = escapeRegex(String(req.query.search).trim());
+    if (search) {
+      query.$or = [
+        { serviceName: { $regex: search, $options: "i" } },
+        { category: { $regex: search, $options: "i" } },
+        { address: { $regex: search, $options: "i" } },
+        { status: { $regex: search, $options: "i" } },
+      ];
+    }
+  }
+
+  const cursor = servicesInfo.find(query);
+  const result = await cursor.toArray();
   res.send(result);
 });
 
