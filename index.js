@@ -24,8 +24,20 @@ export async function connectToMongoDB() {
 const mongoClient = await connectToMongoDB();
 
 const db = mongoClient.db("trimly");
-const database = db.collection("studios");
-const users = db.database("user");
+const studiosInfo = db.collection("studios");
+const users = db.collection("user");
+
+app.post("/studios", async (req, res) => {
+  const data = req.body;
+  const result = await studiosInfo.insertOne(data);
+  res.send(result);
+});
+
+// store all the data from mongodb
+app.get("/studios", async (req, res) => {
+  const result = await studiosInfo.find().toArray();
+  res.send(result);
+});
 
 app.get("/users", async (req, res) => {
   const result = await users.find().toArray();
