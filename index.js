@@ -28,13 +28,13 @@ const servicesInfo = db.collection("services");
 const users = db.collection("user");
 
 // services
-app.post("/studios", async (req, res) => {
+app.post("/services", async (req, res) => {
   const data = req.body;
   const result = await servicesInfo.insertOne(data);
   res.send(result);
 });
 
-app.get("/studios", async (req, res) => {
+app.get("/services", async (req, res) => {
   const result = await servicesInfo.find().toArray();
   res.send(result);
 });
