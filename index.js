@@ -3,10 +3,10 @@ import "dotenv/config";
 import { MongoClient, ObjectId } from "mongodb";
 import cors from "cors";
 import Stripe from "stripe";
-// import { createRemoteJWKSet, jwtVerify } from "jose";
+import { createRemoteJWKSet, jwtVerify } from "jose";
 
 const app = express();
-const port = 8000;
+const port = process.env.PORT || 8000;
 
 app.use(cors());
 app.use(express.json());
@@ -32,15 +32,120 @@ const booking = db.collection("booking");
 const users = db.collection("user");
 const payments = db.collection("payments");
 
-// services
-app.post("/services", async (req, res) => {
-  const data = req.body;
-  const result = await servicesInfo.insertOne(data);
-  res.send(result);
+// Cache JWKS once at module level instead of recreating it on every request
+const clientUrl = process.env.CLIENT_URL?.replace(/\/+$/, "");
+if (!clientUrl) {
+  console.warn(
+    "Warning: CLIENT_URL is not set. Protected routes will fail until CLIENT_URL is configured.",
+  );
+}
+const JWKS = clientUrl
+  ? createRemoteJWKSet(new URL(`${clientUrl}/api/auth/jwks`))
+  : null;
+
+// ==================== AUTH MIDDLEWARE ====================
+
+export const verifyToken = async (req, res, next) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+    return res.status(401).send({ message: "Unauthorized!" });
+  }
+
+  const token = authHeader.split(" ")[1]?.trim();
+  if (!token) {
+    return res.status(401).send({ message: "Unauthorized!" });
+  }
+
+  if (!JWKS) {
+    return res
+      .status(500)
+      .send({ message: "Server auth configuration error." });
+  }
+
+  try {
+    const { payload } = await jwtVerify(token, JWKS);
+
+    // Confirm user still exists (blocks deleted users immediately) and pull authoritative role
+    const tokenUserId = payload.id || payload.sub;
+    let dbUser = null;
+
+    if (tokenUserId && ObjectId.isValid(String(tokenUserId))) {
+      dbUser = await users.findOne({ _id: new ObjectId(String(tokenUserId)) });
+    } else if (payload.email) {
+      dbUser = await users.findOne({ email: String(payload.email).trim() });
+    }
+
+    if (!dbUser) {
+      return res
+        .status(401)
+        .send({ message: "Unauthorized: Account not found or removed." });
+    }
+
+    req.user = {
+      ...payload,
+      id: dbUser._id.toString(),
+      email: dbUser.email || String(payload.email || "").trim(),
+      name: dbUser.name || String(payload.name || "").trim(),
+      role: dbUser.role || payload.role || "user",
+    };
+
+    return next();
+  } catch (error) {
+    const code = error?.code || "";
+    if (
+      code.startsWith("ERR_JWT") ||
+      code.startsWith("ERR_JWS") ||
+      code.startsWith("ERR_JOSE") ||
+      code === "ERR_JWKS_NO_MATCHING_KEY"
+    ) {
+      return res
+        .status(401)
+        .send({ message: "Unauthorized: Invalid or expired token." });
+    }
+
+    console.error("Token verification error:", error);
+    return res.status(500).send({ message: "Server Error!" });
+  }
+};
+
+export const verifyRole = (roles = []) => {
+  const allowedRoles = Array.isArray(roles) ? roles : [roles];
+
+  return (req, res, next) => {
+    if (!req.user) {
+      return res.status(401).send({ message: "Unauthorized!" });
+    }
+
+    const role = req.user.role;
+
+    if (role && allowedRoles.includes(role)) {
+      return next();
+    }
+
+    return res.status(403).send({
+      message:
+        "Forbidden: You do not have the required role to access this resource.",
+    });
+  };
+};
+
+// ==================== SERVICES ====================
+
+// Admin only: create a new service
+app.post("/services", verifyToken, verifyRole(["admin"]), async (req, res) => {
+  try {
+    const data = req.body ?? {};
+    const result = await servicesInfo.insertOne(data);
+    res.status(201).send(result);
+  } catch (err) {
+    console.error("Error creating service:", err);
+    res.status(500).send({ message: "Failed to create service." });
+  }
 });
 
 const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+// Public: browse/search services (used by home page, /services, and admin catalog)
 app.get("/services", async (req, res) => {
   const query = {};
 
@@ -85,12 +190,17 @@ app.get("/services", async (req, res) => {
     sortOption.price = -1;
   }
 
-  const cursor = servicesInfo.find(query).sort(sortOption);
-  const result = await cursor.toArray();
-  res.send(result);
+  try {
+    const cursor = servicesInfo.find(query).sort(sortOption);
+    const result = await cursor.toArray();
+    res.send(result);
+  } catch (err) {
+    console.error("Error fetching services:", err);
+    res.status(500).send({ message: "Failed to fetch services." });
+  }
 });
 
-// Get single service
+// Public: get single service details
 app.get("/services/:id", async (req, res) => {
   const { id } = req.params;
 
@@ -112,158 +222,172 @@ app.get("/services/:id", async (req, res) => {
   }
 });
 
-// Update an existing service (used by /dashboard/admin/services edit dialog)
-app.patch("/services/:id", async (req, res) => {
-  const { id } = req.params;
+// Admin only: update an existing service
+app.patch(
+  "/services/:id",
+  verifyToken,
+  verifyRole(["admin"]),
+  async (req, res) => {
+    const { id } = req.params;
 
-  if (!ObjectId.isValid(id)) {
-    return res.status(400).send({ message: "Invalid service ID." });
-  }
-
-  const body = req.body ?? {};
-  const updates = {};
-
-  if (body.serviceName !== undefined) {
-    const trimmed = String(body.serviceName).trim();
-    if (!trimmed) {
-      return res.status(400).send({ message: "Service name cannot be empty." });
-    }
-    updates.serviceName = trimmed;
-  }
-
-  if (body.status !== undefined) {
-    const allowedStatuses = ["active", "inactive", "draft"];
-    if (!allowedStatuses.includes(body.status)) {
-      return res.status(400).send({ message: "Invalid service status." });
-    }
-    updates.status = body.status;
-  }
-
-  if (body.durationMinutes !== undefined) {
-    const duration = Number(body.durationMinutes);
-    if (!Number.isFinite(duration) || duration <= 0) {
-      return res
-        .status(400)
-        .send({ message: "Duration must be greater than 0 minutes." });
-    }
-    updates.durationMinutes = duration;
-  }
-
-  if (body.price !== undefined) {
-    const price = Number(body.price);
-    if (!Number.isFinite(price) || price < 0) {
-      return res.status(400).send({ message: "Price must be 0 or greater." });
-    }
-    updates.price = price;
-  }
-
-  if (body.securityDeposit !== undefined) {
-    const deposit = Number(body.securityDeposit);
-    if (!Number.isFinite(deposit) || deposit < 0) {
-      return res
-        .status(400)
-        .send({ message: "Security deposit must be 0 or greater." });
-    }
-    updates.securityDeposit = deposit;
-  }
-
-  if (body.instantBook !== undefined) {
-    updates.instantBook = Boolean(body.instantBook);
-  }
-
-  const stringFields = [
-    "category",
-    "area",
-    "address",
-    "overview",
-    "providerName",
-    "providerEmail",
-    "providerImage",
-  ];
-
-  for (const field of stringFields) {
-    if (body[field] !== undefined) {
-      updates[field] = String(body[field]).trim();
-    }
-  }
-
-  const arrayFields = [
-    "images",
-    "audience",
-    "accessAndFacilities",
-    "bookingPerks",
-    "awards",
-  ];
-
-  for (const field of arrayFields) {
-    if (Array.isArray(body[field])) {
-      updates[field] = body[field]
-        .map((item) => String(item).trim())
-        .filter(Boolean);
-    }
-  }
-
-  if (Object.keys(updates).length === 0) {
-    return res.status(400).send({ message: "No valid fields to update." });
-  }
-
-  updates.updatedAt = new Date().toISOString();
-
-  try {
-    const updatedService = await servicesInfo.findOneAndUpdate(
-      { _id: new ObjectId(id) },
-      { $set: updates },
-      { returnDocument: "after" },
-    );
-
-    if (!updatedService) {
-      return res.status(404).send({ message: "Service not found." });
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({ message: "Invalid service ID." });
     }
 
-    res.send({
-      acknowledged: true,
-      modifiedCount: 1,
-      data: updatedService,
-    });
-  } catch (err) {
-    console.error("Error updating service:", err);
-    res.status(500).send({ message: "Failed to update service." });
-  }
-});
+    const body = req.body ?? {};
+    const updates = {};
 
-// Delete a service (used by /dashboard/admin/services trash action)
-app.delete("/services/:id", async (req, res) => {
-  const { id } = req.params;
-
-  if (!ObjectId.isValid(id)) {
-    return res.status(400).send({ message: "Invalid service ID." });
-  }
-
-  try {
-    const result = await servicesInfo.deleteOne({ _id: new ObjectId(id) });
-
-    if (result.deletedCount === 0) {
-      return res.status(404).send({ message: "Service not found." });
+    if (body.serviceName !== undefined) {
+      const trimmed = String(body.serviceName).trim();
+      if (!trimmed) {
+        return res
+          .status(400)
+          .send({ message: "Service name cannot be empty." });
+      }
+      updates.serviceName = trimmed;
     }
 
-    res.send({
-      acknowledged: result.acknowledged,
-      deletedCount: result.deletedCount,
-      message: "Service deleted successfully.",
-    });
-  } catch (err) {
-    console.error("Error deleting service:", err);
-    res.status(500).send({ message: "Failed to delete service." });
-  }
-});
+    if (body.status !== undefined) {
+      const allowedStatuses = ["active", "inactive", "draft"];
+      if (!allowedStatuses.includes(body.status)) {
+        return res.status(400).send({ message: "Invalid service status." });
+      }
+      updates.status = body.status;
+    }
 
-//booking
-app.post("/bookings", async (req, res) => {
-  const { serviceId, bookingDate, userEmail, userName, userId } = req.body;
+    if (body.durationMinutes !== undefined) {
+      const duration = Number(body.durationMinutes);
+      if (!Number.isFinite(duration) || duration <= 0) {
+        return res
+          .status(400)
+          .send({ message: "Duration must be greater than 0 minutes." });
+      }
+      updates.durationMinutes = duration;
+    }
 
-  if (!serviceId || !bookingDate || !userEmail) {
+    if (body.price !== undefined) {
+      const price = Number(body.price);
+      if (!Number.isFinite(price) || price < 0) {
+        return res.status(400).send({ message: "Price must be 0 or greater." });
+      }
+      updates.price = price;
+    }
+
+    if (body.securityDeposit !== undefined) {
+      const deposit = Number(body.securityDeposit);
+      if (!Number.isFinite(deposit) || deposit < 0) {
+        return res
+          .status(400)
+          .send({ message: "Security deposit must be 0 or greater." });
+      }
+      updates.securityDeposit = deposit;
+    }
+
+    if (body.instantBook !== undefined) {
+      updates.instantBook = Boolean(body.instantBook);
+    }
+
+    const stringFields = [
+      "category",
+      "area",
+      "address",
+      "overview",
+      "providerName",
+      "providerEmail",
+      "providerImage",
+    ];
+
+    for (const field of stringFields) {
+      if (body[field] !== undefined) {
+        updates[field] = String(body[field]).trim();
+      }
+    }
+
+    const arrayFields = [
+      "images",
+      "audience",
+      "accessAndFacilities",
+      "bookingPerks",
+      "awards",
+    ];
+
+    for (const field of arrayFields) {
+      if (Array.isArray(body[field])) {
+        updates[field] = body[field]
+          .map((item) => String(item).trim())
+          .filter(Boolean);
+      }
+    }
+
+    if (Object.keys(updates).length === 0) {
+      return res.status(400).send({ message: "No valid fields to update." });
+    }
+
+    updates.updatedAt = new Date().toISOString();
+
+    try {
+      const updatedService = await servicesInfo.findOneAndUpdate(
+        { _id: new ObjectId(id) },
+        { $set: updates },
+        { returnDocument: "after" },
+      );
+
+      if (!updatedService) {
+        return res.status(404).send({ message: "Service not found." });
+      }
+
+      res.send({
+        acknowledged: true,
+        modifiedCount: 1,
+        data: updatedService,
+      });
+    } catch (err) {
+      console.error("Error updating service:", err);
+      res.status(500).send({ message: "Failed to update service." });
+    }
+  },
+);
+
+// Admin only: delete a service 
+app.delete(
+  "/services/:id",
+  verifyToken,
+  verifyRole(["admin"]),
+  async (req, res) => {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({ message: "Invalid service ID." });
+    }
+
+    try {
+      const result = await servicesInfo.deleteOne({ _id: new ObjectId(id) });
+
+      if (result.deletedCount === 0) {
+        return res.status(404).send({ message: "Service not found." });
+      }
+
+      res.send({
+        acknowledged: result.acknowledged,
+        deletedCount: result.deletedCount,
+        message: "Service deleted successfully.",
+      });
+    } catch (err) {
+      console.error("Error deleting service:", err);
+      res.status(500).send({ message: "Failed to delete service." });
+    }
+  },
+);
+
+// ==================== BOOKINGS ====================
+
+// Authenticated users: create a booking tied strictly to req.user
+app.post("/bookings", verifyToken, async (req, res) => {
+  const { serviceId, bookingDate, userName } = req.body ?? {};
+
+  if (!serviceId || !bookingDate) {
     return res.status(400).send({
-      message: "serviceId, bookingDate, and userEmail are required.",
+      message: "serviceId and bookingDate are required.",
     });
   }
 
@@ -286,9 +410,6 @@ app.post("/bookings", async (req, res) => {
         .send({ message: "This service is not currently available." });
     }
 
-    // Pull the authoritative MongoDB _id from the user collection by email
-    const userDoc = await users.findOne({ email: String(userEmail).trim() });
-
     const bookingData = {
       serviceId: serviceDoc._id.toString(),
       serviceName: serviceDoc.serviceName,
@@ -308,9 +429,9 @@ app.post("/bookings", async (req, res) => {
       bookingDate: String(bookingDate).trim(),
       appointmentStatus: "pending", // "pending" | "confirmed" | "canceled"
       paymentStatus: "unpaid",
-      userId: userDoc ? userDoc._id.toString() : String(userId || ""),
-      userEmail: String(userEmail).trim(),
-      userName: String(userName || userDoc?.name || "").trim(),
+      userId: req.user.id,
+      userEmail: req.user.email,
+      userName: String(userName || req.user.name || "").trim(),
       createdAt: new Date().toISOString(),
     };
 
@@ -322,12 +443,17 @@ app.post("/bookings", async (req, res) => {
   }
 });
 
-// Get bookings (filter by userId, appointmentStatus, or paymentStatus)
-app.get("/bookings", async (req, res) => {
+// Authenticated users: admin/staff see all (optionally filtered); regular users see only their own
+app.get("/bookings", verifyToken, async (req, res) => {
   const query = {};
+  const isPrivileged = ["admin", "staff"].includes(req.user.role);
 
-  if (req.query.userId) {
-    query.userId = String(req.query.userId).trim();
+  if (isPrivileged) {
+    if (req.query.userId) {
+      query.userId = String(req.query.userId).trim();
+    }
+  } else {
+    query.userId = req.user.id;
   }
 
   if (req.query.appointmentStatus) {
@@ -347,7 +473,8 @@ app.get("/bookings", async (req, res) => {
   }
 });
 
-app.get("/bookings/:id", async (req, res) => {
+// Authenticated users: owner, staff, or admin only
+app.get("/bookings/:id", verifyToken, async (req, res) => {
   const { id } = req.params;
 
   if (!ObjectId.isValid(id)) {
@@ -361,6 +488,13 @@ app.get("/bookings/:id", async (req, res) => {
       return res.status(404).send({ message: "Booking not found." });
     }
 
+    const isPrivileged = ["admin", "staff"].includes(req.user.role);
+    if (!isPrivileged && result.userId !== req.user.id) {
+      return res
+        .status(403)
+        .send({ message: "Not authorized to view this booking." });
+    }
+
     res.send(result);
   } catch (err) {
     console.error("Error fetching booking:", err);
@@ -368,10 +502,13 @@ app.get("/bookings/:id", async (req, res) => {
   }
 });
 
-// Update booking (user cancel when pending, user pay when confirmed, or admin status update)
-app.patch("/bookings/:id", async (req, res) => {
+// Authenticated users:
+// - Regular user: can only cancel their own pending booking
+// - Staff: can update appointmentStatus
+// - Admin: can update appointmentStatus and paymentStatus
+app.patch("/bookings/:id", verifyToken, async (req, res) => {
   const { id } = req.params;
-  const { appointmentStatus, paymentStatus, userId } = req.body;
+  const { appointmentStatus, paymentStatus } = req.body ?? {};
 
   if (!ObjectId.isValid(id)) {
     return res.status(400).send({ message: "Invalid booking ID." });
@@ -401,17 +538,38 @@ app.patch("/bookings/:id", async (req, res) => {
       return res.status(404).send({ message: "Booking not found." });
     }
 
-    // Ownership check when updated by the user
-    if (userId && existing.userId !== String(userId).trim()) {
+    const isAdmin = req.user.role === "admin";
+    const isPrivileged = isAdmin || req.user.role === "staff";
+    const isOwner = existing.userId === req.user.id;
+
+    if (!isPrivileged && !isOwner) {
       return res
         .status(403)
         .send({ message: "Not authorized to update this booking." });
     }
 
+    // Only admins can manually toggle paymentStatus (users pay via /payments/checkout-verify)
+    if (paymentStatus !== undefined && !isAdmin) {
+      return res.status(403).send({
+        message: "Forbidden: Only admins can update payment status directly.",
+      });
+    }
+
+    // Regular users can only cancel their own bookings
+    if (
+      !isPrivileged &&
+      appointmentStatus !== undefined &&
+      appointmentStatus !== "canceled"
+    ) {
+      return res.status(403).send({
+        message: "Forbidden: You can only cancel pending appointments.",
+      });
+    }
+
     const updates = {};
 
     if (appointmentStatus === "canceled") {
-      if (userId && existing.appointmentStatus !== "pending") {
+      if (!isPrivileged && existing.appointmentStatus !== "pending") {
         return res.status(400).send({
           message: "Only pending appointments can be canceled.",
         });
@@ -422,8 +580,11 @@ app.patch("/bookings/:id", async (req, res) => {
       updates.appointmentStatus = appointmentStatus;
     }
 
+    const effectiveAppointmentStatus =
+      updates.appointmentStatus ?? existing.appointmentStatus;
+
     if (paymentStatus === "paid") {
-      if (existing.appointmentStatus !== "confirmed") {
+      if (effectiveAppointmentStatus !== "confirmed") {
         return res.status(400).send({
           message: "Only confirmed appointments can be paid.",
         });
@@ -462,9 +623,11 @@ app.patch("/bookings/:id", async (req, res) => {
   }
 });
 
-// Verify Stripe Checkout session, save payment, and mark booking as paid
-app.post("/payments/checkout-verify", async (req, res) => {
-  const { sessionId, userId } = req.body;
+// ==================== PAYMENTS ====================
+
+// Authenticated users: verify their own Stripe Checkout session and mark booking as paid
+app.post("/payments/checkout-verify", verifyToken, async (req, res) => {
+  const { sessionId } = req.body ?? {};
 
   if (!sessionId) {
     return res
@@ -486,7 +649,7 @@ app.post("/payments/checkout-verify", async (req, res) => {
       currency,
     } = stripeSession;
 
-    // 1. Ensure the session belongs to the currently logged-in user
+    // 1. Ensure the session belongs to the authenticated user (or admin)
     if (!metadata?.userId || !metadata?.bookingId) {
       return res.status(400).send({
         success: false,
@@ -494,7 +657,7 @@ app.post("/payments/checkout-verify", async (req, res) => {
       });
     }
 
-    if (userId && String(metadata.userId) !== String(userId).trim()) {
+    if (String(metadata.userId) !== req.user.id && req.user.role !== "admin") {
       return res.status(403).send({
         success: false,
         message: "This payment session does not belong to the current user.",
@@ -566,7 +729,6 @@ app.post("/payments/checkout-verify", async (req, res) => {
       payment: { ...payment, _id: result.insertedId },
     });
   } catch (err) {
-    // Handle concurrent duplicate-insert race if unique index exists on sessionId
     if (err?.code === 11000) {
       const existing = await payments.findOne({ sessionId });
       return res.send({
@@ -585,12 +747,17 @@ app.post("/payments/checkout-verify", async (req, res) => {
   }
 });
 
-// Get all payments
-app.get("/payments", async (req, res) => {
+// Authenticated users: admin sees all payments (optionally filtered); others see only their own
+app.get("/payments", verifyToken, async (req, res) => {
   const query = {};
+  const isAdmin = req.user.role === "admin";
 
-  if (req.query.userId) {
-    query.userId = String(req.query.userId).trim();
+  if (isAdmin) {
+    if (req.query.userId) {
+      query.userId = String(req.query.userId).trim();
+    }
+  } else {
+    query.userId = req.user.id;
   }
 
   if (req.query.payment_status) {
@@ -610,8 +777,10 @@ app.get("/payments", async (req, res) => {
   }
 });
 
-// all api for user
-app.get("/users", async (req, res) => {
+// ==================== USERS ====================
+
+// Admin only: list all users
+app.get("/users", verifyToken, verifyRole(["admin"]), async (req, res) => {
   try {
     const result = await users.find().sort({ createdAt: -1 }).toArray();
     res.send(result);
@@ -621,49 +790,49 @@ app.get("/users", async (req, res) => {
   }
 });
 
-// Delete (block) a user and remove their linked Better Auth sessions/accounts
-app.delete("/users/:id", async (req, res) => {
-  const { id } = req.params;
-  const currentUserId = req.query.currentUserId
-    ? String(req.query.currentUserId).trim()
-    : "";
+// Admin only: delete (block) a user and clear linked Better Auth sessions/accounts
+app.delete(
+  "/users/:id",
+  verifyToken,
+  verifyRole(["admin"]),
+  async (req, res) => {
+    const { id } = req.params;
 
-  if (!ObjectId.isValid(id)) {
-    return res.status(400).send({ message: "Invalid user ID." });
-  }
-
-  if (currentUserId && currentUserId === id) {
-    return res
-      .status(400)
-      .send({ message: "You cannot delete your own admin account." });
-  }
-
-  try {
-    const objectId = new ObjectId(id);
-    const result = await users.deleteOne({ _id: objectId });
-
-    if (result.deletedCount === 0) {
-      return res.status(404).send({ message: "User not found." });
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({ message: "Invalid user ID." });
     }
 
-    // Clear linked Better Auth sessions & accounts so the user is logged out
-    // and cannot sign back in with old credentials
-    const userIdMatch = { $in: [objectId, id] };
-    await Promise.all([
-      db.collection("session").deleteMany({ userId: userIdMatch }),
-      db.collection("account").deleteMany({ userId: userIdMatch }),
-    ]);
+    if (req.user.id === id) {
+      return res
+        .status(400)
+        .send({ message: "You cannot delete your own admin account." });
+    }
 
-    res.send({
-      acknowledged: result.acknowledged,
-      deletedCount: result.deletedCount,
-      message: "User blocked and deleted successfully.",
-    });
-  } catch (err) {
-    console.error("Error deleting user:", err);
-    res.status(500).send({ message: "Failed to delete user." });
-  }
-});
+    try {
+      const objectId = new ObjectId(id);
+      const result = await users.deleteOne({ _id: objectId });
+
+      if (result.deletedCount === 0) {
+        return res.status(404).send({ message: "User not found." });
+      }
+
+      const userIdMatch = { $in: [objectId, id] };
+      await Promise.all([
+        db.collection("session").deleteMany({ userId: userIdMatch }),
+        db.collection("account").deleteMany({ userId: userIdMatch }),
+      ]);
+
+      res.send({
+        acknowledged: result.acknowledged,
+        deletedCount: result.deletedCount,
+        message: "User blocked and deleted successfully.",
+      });
+    } catch (err) {
+      console.error("Error deleting user:", err);
+      res.status(500).send({ message: "Failed to delete user." });
+    }
+  },
+);
 
 app.get("/", (req, res) => {
   res.send("Hello backend!");
