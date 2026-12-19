@@ -1,6 +1,6 @@
 <div align="center">
 
-# Trimly Server
+# Trimly Server (I)
 
 **REST API Backend for the Trimly Salon, Barbershop & Wellness Booking Platform**
 
