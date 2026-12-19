@@ -112,6 +112,151 @@ app.get("/services/:id", async (req, res) => {
   }
 });
 
+// Update an existing service (used by /dashboard/admin/services edit dialog)
+app.patch("/services/:id", async (req, res) => {
+  const { id } = req.params;
+
+  if (!ObjectId.isValid(id)) {
+    return res.status(400).send({ message: "Invalid service ID." });
+  }
+
+  const body = req.body ?? {};
+  const updates = {};
+
+  if (body.serviceName !== undefined) {
+    const trimmed = String(body.serviceName).trim();
+    if (!trimmed) {
+      return res.status(400).send({ message: "Service name cannot be empty." });
+    }
+    updates.serviceName = trimmed;
+  }
+
+  if (body.status !== undefined) {
+    const allowedStatuses = ["active", "inactive", "draft"];
+    if (!allowedStatuses.includes(body.status)) {
+      return res.status(400).send({ message: "Invalid service status." });
+    }
+    updates.status = body.status;
+  }
+
+  if (body.durationMinutes !== undefined) {
+    const duration = Number(body.durationMinutes);
+    if (!Number.isFinite(duration) || duration <= 0) {
+      return res
+        .status(400)
+        .send({ message: "Duration must be greater than 0 minutes." });
+    }
+    updates.durationMinutes = duration;
+  }
+
+  if (body.price !== undefined) {
+    const price = Number(body.price);
+    if (!Number.isFinite(price) || price < 0) {
+      return res.status(400).send({ message: "Price must be 0 or greater." });
+    }
+    updates.price = price;
+  }
+
+  if (body.securityDeposit !== undefined) {
+    const deposit = Number(body.securityDeposit);
+    if (!Number.isFinite(deposit) || deposit < 0) {
+      return res
+        .status(400)
+        .send({ message: "Security deposit must be 0 or greater." });
+    }
+    updates.securityDeposit = deposit;
+  }
+
+  if (body.instantBook !== undefined) {
+    updates.instantBook = Boolean(body.instantBook);
+  }
+
+  const stringFields = [
+    "category",
+    "area",
+    "address",
+    "overview",
+    "providerName",
+    "providerEmail",
+    "providerImage",
+  ];
+
+  for (const field of stringFields) {
+    if (body[field] !== undefined) {
+      updates[field] = String(body[field]).trim();
+    }
+  }
+
+  const arrayFields = [
+    "images",
+    "audience",
+    "accessAndFacilities",
+    "bookingPerks",
+    "awards",
+  ];
+
+  for (const field of arrayFields) {
+    if (Array.isArray(body[field])) {
+      updates[field] = body[field]
+        .map((item) => String(item).trim())
+        .filter(Boolean);
+    }
+  }
+
+  if (Object.keys(updates).length === 0) {
+    return res.status(400).send({ message: "No valid fields to update." });
+  }
+
+  updates.updatedAt = new Date().toISOString();
+
+  try {
+    const updatedService = await servicesInfo.findOneAndUpdate(
+      { _id: new ObjectId(id) },
+      { $set: updates },
+      { returnDocument: "after" },
+    );
+
+    if (!updatedService) {
+      return res.status(404).send({ message: "Service not found." });
+    }
+
+    res.send({
+      acknowledged: true,
+      modifiedCount: 1,
+      data: updatedService,
+    });
+  } catch (err) {
+    console.error("Error updating service:", err);
+    res.status(500).send({ message: "Failed to update service." });
+  }
+});
+
+// Delete a service (used by /dashboard/admin/services trash action)
+app.delete("/services/:id", async (req, res) => {
+  const { id } = req.params;
+
+  if (!ObjectId.isValid(id)) {
+    return res.status(400).send({ message: "Invalid service ID." });
+  }
+
+  try {
+    const result = await servicesInfo.deleteOne({ _id: new ObjectId(id) });
+
+    if (result.deletedCount === 0) {
+      return res.status(404).send({ message: "Service not found." });
+    }
+
+    res.send({
+      acknowledged: result.acknowledged,
+      deletedCount: result.deletedCount,
+      message: "Service deleted successfully.",
+    });
+  } catch (err) {
+    console.error("Error deleting service:", err);
+    res.status(500).send({ message: "Failed to delete service." });
+  }
+});
+
 //booking
 app.post("/bookings", async (req, res) => {
   const { serviceId, bookingDate, userEmail, userName, userId } = req.body;
