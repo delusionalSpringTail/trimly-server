@@ -440,10 +440,62 @@ app.post("/payments/checkout-verify", async (req, res) => {
   }
 });
 
-// user
+
+
+
+// all api for user
 app.get("/users", async (req, res) => {
-  const result = await users.find().toArray();
-  res.send(result);
+  try {
+    const result = await users.find().sort({ createdAt: -1 }).toArray();
+    res.send(result);
+  } catch (err) {
+    console.error("Error fetching users:", err);
+    res.status(500).send({ message: "Failed to fetch users." });
+  }
+});
+
+// Delete (block) a user and remove their linked Better Auth sessions/accounts
+app.delete("/users/:id", async (req, res) => {
+  const { id } = req.params;
+  const currentUserId = req.query.currentUserId
+    ? String(req.query.currentUserId).trim()
+    : "";
+
+  if (!ObjectId.isValid(id)) {
+    return res.status(400).send({ message: "Invalid user ID." });
+  }
+
+  if (currentUserId && currentUserId === id) {
+    return res
+      .status(400)
+      .send({ message: "You cannot delete your own admin account." });
+  }
+
+  try {
+    const objectId = new ObjectId(id);
+    const result = await users.deleteOne({ _id: objectId });
+
+    if (result.deletedCount === 0) {
+      return res.status(404).send({ message: "User not found." });
+    }
+
+    // Clear linked Better Auth sessions & accounts so the user is logged out
+    // and cannot sign back in with old credentials
+    const userIdMatch = { $in: [objectId, id] };
+    await Promise.all([
+      db.collection("session").deleteMany({ userId: userIdMatch }),
+      db.collection("account").deleteMany({ userId: userIdMatch }),
+    ]);
+
+    res.send({
+      acknowledged: result.acknowledged,
+      deletedCount: result.deletedCount,
+      message: "User blocked and deleted successfully.",
+    });
+  } catch (err) {
+    console.error("Error deleting user:", err);
+    res.status(500).send({ message: "Failed to delete user." });
+  }
 });
 
 app.get("/", (req, res) => {
