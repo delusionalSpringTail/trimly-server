@@ -2,6 +2,7 @@ import express from "express";
 import "dotenv/config";
 import { MongoClient, ObjectId } from "mongodb";
 import cors from "cors";
+import Stripe from "stripe";
 // import { createRemoteJWKSet, jwtVerify } from "jose";
 
 const app = express();
@@ -9,6 +10,8 @@ const port = 8000;
 
 app.use(cors());
 app.use(express.json());
+
+const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
 
 const client = new MongoClient(process.env.MONGODB_URI);
 export async function connectToMongoDB() {
@@ -27,6 +30,7 @@ const db = mongoClient.db("trimly");
 const servicesInfo = db.collection("services");
 const booking = db.collection("booking");
 const users = db.collection("user");
+const payments = db.collection("payments");
 
 // services
 app.post("/services", async (req, res) => {
@@ -173,7 +177,7 @@ app.post("/bookings", async (req, res) => {
   }
 });
 
-        // Get bookings (filter by userId, appointmentStatus, or paymentStatus)
+// Get bookings (filter by userId, appointmentStatus, or paymentStatus)
 app.get("/bookings", async (req, res) => {
   const query = {};
 
@@ -198,7 +202,7 @@ app.get("/bookings", async (req, res) => {
   }
 });
 
-        // Update booking (user cancel when pending, user pay when confirmed, or admin status update)
+// Update booking (user cancel when pending, user pay when confirmed, or admin status update)
 app.patch("/bookings/:id", async (req, res) => {
   const { id } = req.params;
   const { appointmentStatus, paymentStatus, userId } = req.body;
@@ -289,6 +293,129 @@ app.patch("/bookings/:id", async (req, res) => {
   } catch (err) {
     console.error("Error updating booking:", err);
     res.status(500).send({ message: "Failed to update booking." });
+  }
+});
+
+// Verify Stripe Checkout session, save payment, and mark booking as paid
+app.post("/payments/checkout-verify", async (req, res) => {
+  const { sessionId, userId } = req.body;
+
+  if (!sessionId) {
+    return res
+      .status(400)
+      .send({ success: false, message: "Session ID is required." });
+  }
+
+  try {
+    const stripeSession = await stripe.checkout.sessions.retrieve(sessionId);
+
+    const {
+      status,
+      payment_status,
+      customer_email,
+      customer_details,
+      metadata,
+      payment_intent,
+      amount_total,
+      currency,
+    } = stripeSession;
+
+    // 1. Ensure the session belongs to the currently logged-in user
+    if (!metadata?.userId || !metadata?.bookingId) {
+      return res.status(400).send({
+        success: false,
+        message: "Missing booking or user metadata on payment session.",
+      });
+    }
+
+    if (userId && String(metadata.userId) !== String(userId).trim()) {
+      return res.status(403).send({
+        success: false,
+        message: "This payment session does not belong to the current user.",
+      });
+    }
+
+    // 2. Confirm Stripe reports the checkout as complete and paid
+    if (status !== "complete" || payment_status !== "paid") {
+      return res.status(400).send({
+        success: false,
+        message: "Payment verification failed.",
+      });
+    }
+
+    // 3. Idempotency: if already saved (e.g. page refresh), return cleanly without duplicating
+    const existingPayment = await payments.findOne({ sessionId });
+    if (existingPayment) {
+      return res.send({
+        success: true,
+        alreadyVerified: true,
+        message: "Payment already verified.",
+        payment: existingPayment,
+      });
+    }
+
+    // 4. Insert payment record into `payments` collection
+    const nowIso = new Date().toISOString();
+    const payment = {
+      sessionId,
+      bookingId: String(metadata.bookingId),
+      serviceId: String(metadata.serviceId || ""),
+      serviceName: String(metadata.serviceName || ""),
+      amountTotal: (amount_total ?? 0) / 100,
+      currency: currency || "usd",
+      status,
+      payment_status,
+      customer_email: customer_email || customer_details?.email || "",
+      userId: String(metadata.userId),
+      payment_intent:
+        typeof payment_intent === "string"
+          ? payment_intent
+          : payment_intent?.id || null,
+      payment_date: nowIso,
+    };
+
+    const result = await payments.insertOne(payment);
+
+    // 5. Mark the booking as paid inside `booking` collection
+    let updateResult = null;
+    if (ObjectId.isValid(metadata.bookingId)) {
+      updateResult = await booking.updateOne(
+        { _id: new ObjectId(metadata.bookingId) },
+        {
+          $set: {
+            paymentStatus: "paid",
+            paymentSessionId: sessionId,
+            paidAt: nowIso,
+            updatedAt: nowIso,
+          },
+        },
+      );
+    }
+
+    return res.send({
+      success: true,
+      alreadyVerified: false,
+      result,
+      updateResult,
+      payment: { ...payment, _id: result.insertedId },
+    });
+  } catch (err) {
+    // Handle concurrent duplicate-insert race if unique index exists on sessionId
+    if (err?.code === 11000) {
+      const existing = await payments.findOne({ sessionId });
+      return res.send({
+        success: true,
+        alreadyVerified: true,
+        message: "Payment already verified.",
+        payment: existing,
+      });
+    }
+
+    console.error("Error verifying payment:", err);
+    return res.status(500).send({
+      success: false,
+      message: "Payment verification failed.",
+    });
   }
 });
 
