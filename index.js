@@ -202,6 +202,27 @@ app.get("/bookings", async (req, res) => {
   }
 });
 
+app.get("/bookings/:id", async (req, res) => {
+  const { id } = req.params;
+
+  if (!ObjectId.isValid(id)) {
+    return res.status(400).send({ message: "Invalid booking ID." });
+  }
+
+  try {
+    const result = await booking.findOne({ _id: new ObjectId(id) });
+
+    if (!result) {
+      return res.status(404).send({ message: "Booking not found." });
+    }
+
+    res.send(result);
+  } catch (err) {
+    console.error("Error fetching booking:", err);
+    res.status(500).send({ message: "Failed to fetch booking." });
+  }
+});
+
 // Update booking (user cancel when pending, user pay when confirmed, or admin status update)
 app.patch("/bookings/:id", async (req, res) => {
   const { id } = req.params;
