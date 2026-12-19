@@ -86,7 +86,7 @@ app.get("/services", async (req, res) => {
   res.send(result);
 });
 
-          // Get single service
+// Get single service
 app.get("/services/:id", async (req, res) => {
   const { id } = req.params;
 
@@ -170,6 +170,125 @@ app.post("/bookings", async (req, res) => {
   } catch (err) {
     console.error("Error creating booking:", err);
     res.status(500).send({ message: "Failed to create booking." });
+  }
+});
+
+        // Get bookings (filter by userId, appointmentStatus, or paymentStatus)
+app.get("/bookings", async (req, res) => {
+  const query = {};
+
+  if (req.query.userId) {
+    query.userId = String(req.query.userId).trim();
+  }
+
+  if (req.query.appointmentStatus) {
+    query.appointmentStatus = String(req.query.appointmentStatus).trim();
+  }
+
+  if (req.query.paymentStatus) {
+    query.paymentStatus = String(req.query.paymentStatus).trim();
+  }
+
+  try {
+    const result = await booking.find(query).sort({ createdAt: -1 }).toArray();
+    res.send(result);
+  } catch (err) {
+    console.error("Error fetching bookings:", err);
+    res.status(500).send({ message: "Failed to fetch bookings." });
+  }
+});
+
+        // Update booking (user cancel when pending, user pay when confirmed, or admin status update)
+app.patch("/bookings/:id", async (req, res) => {
+  const { id } = req.params;
+  const { appointmentStatus, paymentStatus, userId } = req.body;
+
+  if (!ObjectId.isValid(id)) {
+    return res.status(400).send({ message: "Invalid booking ID." });
+  }
+
+  const allowedAppointmentStatuses = ["pending", "confirmed", "canceled"];
+  const allowedPaymentStatuses = ["unpaid", "paid"];
+
+  if (
+    appointmentStatus !== undefined &&
+    !allowedAppointmentStatuses.includes(appointmentStatus)
+  ) {
+    return res.status(400).send({ message: "Invalid appointmentStatus." });
+  }
+
+  if (
+    paymentStatus !== undefined &&
+    !allowedPaymentStatuses.includes(paymentStatus)
+  ) {
+    return res.status(400).send({ message: "Invalid paymentStatus." });
+  }
+
+  try {
+    const existing = await booking.findOne({ _id: new ObjectId(id) });
+
+    if (!existing) {
+      return res.status(404).send({ message: "Booking not found." });
+    }
+
+    // Ownership check when updated by the user
+    if (userId && existing.userId !== String(userId).trim()) {
+      return res
+        .status(403)
+        .send({ message: "Not authorized to update this booking." });
+    }
+
+    const updates = {};
+
+    if (appointmentStatus === "canceled") {
+      if (userId && existing.appointmentStatus !== "pending") {
+        return res.status(400).send({
+          message: "Only pending appointments can be canceled.",
+        });
+      }
+      updates.appointmentStatus = "canceled";
+      updates.canceledAt = new Date().toISOString();
+    } else if (appointmentStatus !== undefined) {
+      updates.appointmentStatus = appointmentStatus;
+    }
+
+    if (paymentStatus === "paid") {
+      if (existing.appointmentStatus !== "confirmed") {
+        return res.status(400).send({
+          message: "Only confirmed appointments can be paid.",
+        });
+      }
+      if (existing.paymentStatus === "paid") {
+        return res.status(400).send({
+          message: "This appointment is already paid.",
+        });
+      }
+      updates.paymentStatus = "paid";
+      updates.paidAt = new Date().toISOString();
+    } else if (paymentStatus !== undefined) {
+      updates.paymentStatus = paymentStatus;
+    }
+
+    if (Object.keys(updates).length === 0) {
+      return res.status(400).send({ message: "No valid fields to update." });
+    }
+
+    updates.updatedAt = new Date().toISOString();
+
+    const updatedBooking = await booking.findOneAndUpdate(
+      { _id: new ObjectId(id) },
+      { $set: updates },
+      { returnDocument: "after" },
+    );
+
+    res.send({
+      acknowledged: true,
+      modifiedCount: 1,
+      data: updatedBooking,
+    });
+  } catch (err) {
+    console.error("Error updating booking:", err);
+    res.status(500).send({ message: "Failed to update booking." });
   }
 });
 
