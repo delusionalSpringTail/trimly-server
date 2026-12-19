@@ -440,8 +440,30 @@ app.post("/payments/checkout-verify", async (req, res) => {
   }
 });
 
+// Get all payments
+app.get("/payments", async (req, res) => {
+  const query = {};
 
+  if (req.query.userId) {
+    query.userId = String(req.query.userId).trim();
+  }
 
+  if (req.query.payment_status) {
+    query.payment_status = String(req.query.payment_status).trim();
+  }
+
+  try {
+    const result = await payments
+      .find(query)
+      .sort({ payment_date: -1, _id: -1 })
+      .toArray();
+
+    res.send(result);
+  } catch (err) {
+    console.error("Error fetching payments:", err);
+    res.status(500).send({ message: "Failed to fetch payments." });
+  }
+});
 
 // all api for user
 app.get("/users", async (req, res) => {
